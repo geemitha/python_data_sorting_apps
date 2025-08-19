@@ -1,0 +1,56 @@
+import pandas as pd
+
+def clean_categories(categories):
+    return categories.replace('(Q1)', '').strip() if pd.notna(categories) else categories
+
+def process_files(file1, file2, output_file):
+    # Load first CSV (assume standard comma-separated)
+    df1 = pd.read_csv(file1)
+
+    # Ensure columns exist
+    required_cols = ['ISSN', 'eISSN', 'Journal Name', 'Publisher Name', 'Journal Website']
+    if not all(col in df1.columns for col in required_cols):
+        raise ValueError("First CSV must contain these columns: " + ", ".join(required_cols))
+
+    # Create a copy of eISSN rows into ISSN, update Journal Name
+    df_eissn = df1[df1['eISSN'].notna()].copy()
+    df_eissn['ISSN'] = df_eissn['eISSN']
+    df_eissn['Journal Name'] = df_eissn['Journal Name'].astype(str) + ' -electronic record'
+
+    # Combine original with eISSN-expanded rows
+    df_combined = pd.concat([df1, df_eissn], ignore_index=True)
+
+    # Drop any rows where ISSN is missing
+    df_combined = df_combined[df_combined['ISSN'].notna()]
+
+    # Load second CSV (semicolon separated)
+    df2 = pd.read_csv(file2, sep=';')
+
+    # Extract the ISSN column and explode it
+    if 'ISSN' not in df2.columns:
+        raise ValueError("Second CSV must contain a column named 'ISSN'")
+
+    df2 = df2[df2['ISSN'].notna()]
+    df2['ISSN_list'] = df2['ISSN'].str.split(',')
+    df2_exploded = df2.explode('ISSN_list')
+    df2_exploded['ISSN_list'] = df2_exploded['ISSN_list'].str.strip()
+
+    # Merge with first CSV on ISSN
+    merged = pd.merge(df2_exploded, df_combined, left_on='ISSN_list', right_on='ISSN', how='inner')
+
+    # Clean the 'Categories' column
+    merged['Categories'] = merged['Categories'].apply(clean_categories)
+
+    # Select and reorder final output columns
+    output_columns = ['Journal Name', 'ISSN', 'Publisher Name', 'Journal Website', 'SJR Best Quartile', 'Categories']
+    output_df = merged[output_columns].dropna(subset=['ISSN'])
+
+    # Remove duplicates if necessary
+    output_df = output_df.drop_duplicates()
+
+    # Save to output CSV
+    output_df.to_csv(output_file, index=False)
+    print(f"Output saved to: {output_file}")
+
+# === Example usage ===
+# process_files('first_file.csv', 'second_file.csv', 'output_fileseco .csv')

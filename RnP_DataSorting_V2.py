@@ -1,0 +1,192 @@
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+import pandas as pd
+import re
+import os
+
+# ---- Helper functions ----
+def safe_read_csv(path, sep=","):
+    """Try UTF-8 first, then fall back to Latin-1 if needed."""
+    try:
+        return pd.read_csv(path, sep=sep, encoding="utf-8")
+    except UnicodeDecodeError:
+        return pd.read_csv(path, sep=sep, encoding="latin1")
+
+def format_issn(issn):
+    if pd.isna(issn):
+        return ''
+    issn = str(issn)
+    issn = re.sub(r'[\s\u200B\u200C\u200D\uFEFF]', '', issn)  # remove invisible spaces
+    issn = re.sub(r'[\u2010-\u2015\u2212]', '-', issn)        # normalize dash characters
+    issn = issn.replace('-', '')
+    return f"{issn[:4]}-{issn[4:]}" if len(issn) == 8 else ''
+
+def process_csv_files(csv1_path, csv2_path, csv3_path, output_path):
+    # Load CSV 1 (CAUL)
+    df1 = safe_read_csv(csv1_path)
+    df1.columns = df1.columns.str.strip().str.lower()
+
+    required1 = {'issn', 'eissn', 'victoria university'}
+    if not required1.issubset(df1.columns):
+        raise ValueError("CSV 1 must contain: 'ISSN', 'eISSN', 'Victoria University'.")
+
+    df1 = df1[df1['victoria university'].astype(str).str.strip().str.lower() == 'y']
+    df1['issn'] = df1['issn'].apply(format_issn)
+    df1['eissn'] = df1['eissn'].apply(format_issn)
+
+    # Create duplicate rows for eISSN
+    eissn_rows = df1[df1['eissn'] != ''].copy()
+    eissn_rows['issn'] = eissn_rows['eissn']
+    if 'journal name' in eissn_rows.columns:
+        eissn_rows['journal name'] = eissn_rows['journal name']
+
+    df1_extended = pd.concat([df1, eissn_rows], ignore_index=True)
+    df1_extended = df1_extended[df1_extended['issn'].astype(str).str.strip() != '']
+
+    # Load CSV 2 (Scimago)
+    df2 = safe_read_csv(csv2_path, sep=';')
+    df2.columns = df2.columns.str.strip().str.lower()
+    if 'issn' not in df2.columns:
+        raise ValueError("CSV 2 must contain 'ISSN'.")
+
+    exploded_rows = []
+    for _, row in df2.iterrows():
+        raw_issns = str(row['issn']).split(',')
+        formatted_issns = [format_issn(issn) for issn in raw_issns if format_issn(issn)]
+        for issn in formatted_issns:
+            exploded_rows.append({
+                'issn': issn,
+                'sjr best quartile': row.get('sjr best quartile', ''),
+                'categories': re.sub(r'\(Q\d+\)', '', str(row.get('categories', '')).strip()).strip()
+            })
+    df2_expanded = pd.DataFrame(exploded_rows)
+
+    merged = pd.merge(df1_extended, df2_expanded, on='issn', how='left')
+
+    # Load CSV 3 (ISSN + Journal Website)
+    if csv3_path:
+        df3 = safe_read_csv(csv3_path)
+        df3.columns = df3.columns.str.strip().str.lower()
+        if not {'issn', 'journal website'}.issubset(df3.columns):
+            raise ValueError("CSV 3 must contain 'ISSN' and 'Journal Website'.")
+        df3['issn'] = df3['issn'].apply(format_issn)
+
+        # Merge CSV3 to fill missing journal website data
+        merged = pd.merge(merged, df3[['issn', 'journal website']], on='issn', how='left', suffixes=('', '_csv3'))
+        merged['journal website'] = merged.apply(
+            lambda r: r['journal website'] if pd.notna(r['journal website']) and str(r['journal website']).strip()
+            else r.get('journal website_csv3', ''), axis=1
+        )
+        merged.drop(columns=[col for col in merged.columns if col.endswith('_csv3')], inplace=True)
+
+    output_df = merged[[ 
+        'journal name', 'issn', 'publisher name', 'sjr best quartile', 'categories', 'journal website'
+    ]].rename(columns={
+        'journal name': 'title',
+        'issn': 'issn',
+        'publisher name': 'publisher',
+        'sjr best quartile': 'ranking',
+        'categories': 'discipline',
+        'journal website': 'journalHome'
+    })
+
+    # Always save as UTF-8 with BOM so Excel opens it correctly
+    output_df.to_csv(output_path, index=False, encoding="utf-8-sig")
+
+# ---- GUI ----
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("📊 ISSN Merger Tool")
+        self.geometry("800x350")
+        self.configure(bg="#f4f4f4")
+        self.resizable(True, True)
+
+        style = ttk.Style(self)
+        style.configure("TButton", font=("Segoe UI", 10), padding=6)
+        style.configure("TLabel", background="#f4f4f4", font=("Segoe UI", 10))
+
+        pad = {'padx': 10, 'pady': 5}
+
+        # CSV 1
+        ttk.Label(self, text="CSV 1 (CAUL Data csv file):").grid(row=0, column=0, sticky="w", **pad)
+        self.csv1_var = tk.StringVar()
+        ttk.Entry(self, textvariable=self.csv1_var, width=70).grid(row=0, column=1, **pad)
+        ttk.Button(self, text="📂 Browse", command=self.pick_csv1).grid(row=0, column=2, **pad)
+
+        # CSV 2
+        ttk.Label(self, text="CSV 2 (Scimago Data csv file):").grid(row=1, column=0, sticky="w", **pad)
+        self.csv2_var = tk.StringVar()
+        ttk.Entry(self, textvariable=self.csv2_var, width=70).grid(row=1, column=1, **pad)
+        ttk.Button(self, text="📂 Browse", command=self.pick_csv2).grid(row=1, column=2, **pad)
+
+        # CSV 3
+        ttk.Label(self, text="CSV 3 (Journal Website csv file):").grid(row=2, column=0, sticky="w", **pad)
+        self.csv3_var = tk.StringVar()
+        ttk.Entry(self, textvariable=self.csv3_var, width=70).grid(row=2, column=1, **pad)
+        ttk.Button(self, text="📂 Browse", command=self.pick_csv3).grid(row=2, column=2, **pad)
+
+        # Output
+        ttk.Label(self, text="Output file:").grid(row=3, column=0, sticky="w", **pad)
+        self.out_var = tk.StringVar()
+        ttk.Entry(self, textvariable=self.out_var, width=70).grid(row=3, column=1, **pad)
+        ttk.Button(self, text="💾 Save as", command=self.pick_output).grid(row=3, column=2, **pad)
+
+        # Run Button
+        self.run_btn = ttk.Button(self, text="🚀 Start Processing", command=self.run)
+        self.run_btn.grid(row=4, column=1, sticky="e", **pad)
+
+        # Status
+        self.status = ttk.Label(self, text="", foreground="green")
+        self.status.grid(row=5, column=1, sticky="w", **pad)
+
+    def pick_csv1(self):
+        p = filedialog.askopenfilename(title="Select CSV 1", filetypes=[("CSV files", "*.csv")])
+        if p: self.csv1_var.set(p)
+
+    def pick_csv2(self):
+        p = filedialog.askopenfilename(title="Select CSV 2", filetypes=[("CSV files", "*.csv")])
+        if p: self.csv2_var.set(p)
+
+    def pick_csv3(self):
+        p = filedialog.askopenfilename(title="Select CSV 3", filetypes=[("CSV files", "*.csv")])
+        if p: self.csv3_var.set(p)
+
+    def pick_output(self):
+        default = "merged_output.csv"
+        start_dir = os.path.dirname(self.csv1_var.get()) or os.getcwd()
+        p = filedialog.asksaveasfilename(
+            title="Save output CSV",
+            defaultextension=".csv",
+            initialdir=start_dir,
+            initialfile=default,
+            filetypes=[("CSV files", "*.csv")]
+        )
+        if p: self.out_var.set(p)
+
+    def run(self):
+        csv1, csv2, csv3, out = self.csv1_var.get(), self.csv2_var.get(), self.csv3_var.get(), self.out_var.get()
+        if not csv1 or not csv2:
+            messagebox.showerror("Missing file", "Please select both CSV 1 and CSV 2.")
+            return
+        if not out:
+            messagebox.showerror("Missing output", "Please choose an output file.")
+            return
+
+        try:
+            self.run_btn.config(state="disabled")
+            self.status.config(text="Processing… please wait.")
+            self.update_idletasks()
+
+            process_csv_files(csv1, csv2, csv3, out)
+
+            self.status.config(text=f"✅ Done! Output saved to:\n{out}")
+            messagebox.showinfo("Success", f"Output saved to:\n{out}")
+        except Exception as e:
+            self.status.config(text="")
+            messagebox.showerror("Error", str(e))
+        finally:
+            self.run_btn.config(state="normal")
+
+if __name__ == "__main__":
+    App().mainloop()

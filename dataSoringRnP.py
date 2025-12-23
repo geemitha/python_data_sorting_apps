@@ -37,7 +37,7 @@ def process_csv_files(csv1_path, csv2_path, output_path):
     eissn_rows = df1[df1['eissn'] != ''].copy()
     eissn_rows['issn'] = eissn_rows['eissn']
     if 'journal name' in eissn_rows.columns:
-        eissn_rows['journal name'] = eissn_rows['journal name'] + " -(electronic)"
+        eissn_rows['journal name'] = eissn_rows['journal name'] + " (e-ISSN)"
 
     df1_extended = pd.concat([df1, eissn_rows], ignore_index=True)
     df1_extended = df1_extended[df1_extended['issn'].astype(str).str.strip() != '']
